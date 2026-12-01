@@ -30,6 +30,10 @@ document.addEventListener('DOMContentLoaded', function () {
   view.addEventListener('submit', salvarRegulamentoPublico);
 
   initPaginaPublica(function () { renderModalidades(false); });
+  /* A sessão do organizador chega depois dos dados públicos: redesenha com o editor */
+  if (modoEditor && window.authPronto) {
+    window.authPronto.then(function () { if (window.isMaster && isMaster()) onReady(function () { renderModalidades(true); }); });
+  }
 });
 
 /* Agrupa as modalidades do turno por nome (Futsal masc. + fem. = um esporte) */
@@ -43,7 +47,8 @@ function esportesDoTurno() {
 }
 
 function renderModalidades(forcar) {
-  var podeEditar = modoEditor && Boolean(getSession());
+  /* Edição inline do regulamento: só administrador confirmado pelo Firebase Auth */
+  var podeEditar = modoEditor && typeof isMaster === 'function' && isMaster();
   var esportes = esportesDoTurno();
   if (!esportes.some(function (e) { return e.nome === esporteSelecionado; })) {
     esporteSelecionado = esportes.length ? esportes[0].nome : null;

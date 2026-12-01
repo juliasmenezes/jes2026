@@ -1,26 +1,27 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-colecoes="" data-auth="sempre">
 <head>
   <meta charset="UTF-8">
-  <script>(function(){if(window.top===window.self){var a=location.pathname.split('/').pop()||'home.html';location.replace('index.html?p='+encodeURIComponent(a+location.search+location.hash));}})();</script>
+  <script src="js/moldura.js"></script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>JES 2026 — Acesso do Organizador</title>
   <meta name="robots" content="noindex">
   <meta name="theme-color" content="#FFFFFF">
   <link rel="icon" type="image/png" href="img/logo-128.png">
-  <script>(function(){var t;try{t=localStorage.getItem('jes2026_categoria')}catch(e){}if(t!=='manha'&&t!=='tarde'&&t!=='fund'){t=new Date(Date.now()-10800000).getUTCHours()<12?'manha':'tarde'}document.documentElement.setAttribute('data-turno',t);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',({manha:'#FFFFFF',tarde:'#0B0C0F',fund:'#B8040F'})[t])})();</script>
+  <script src="js/tema-inicial.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js">
   <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js">
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,700;0,800;0,900;1,700;1,800;1,900&family=Barlow:wght@400;500;600;700;800&display=swap">
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body class="login-page">
   <main class="login">
     <section class="login__marca" aria-hidden="true">
-      <img src="img/logo-512.png" alt="" width="190" height="190">
+      <img src="img/logo-512.webp" alt="" width="190" height="190">
       <h1 class="login__titulo">Jogos Estudantis <em>SESI</em></h1>
       <ul class="login__features">
         <li><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></svg>Placar ao vivo com poucos toques</li>
@@ -63,6 +64,23 @@
       </form>
     </section>
   </main>
+
+  <!-- Troca obrigatória de senha (senha provisória): mesmos estilos dos modais do painel -->
+  <div class="modal-overlay" id="modal-troca-senha" role="dialog" aria-modal="true" aria-labelledby="titulo-troca-senha" aria-hidden="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 class="modal-title" id="titulo-troca-senha">Crie sua senha</h3>
+      </div>
+      <form class="modal-form" id="form-troca-senha" novalidate>
+        <input type="email" id="troca-usuario" autocomplete="username" hidden>
+        <p class="field-hint">Sua senha atual é provisória. Escolha uma nova senha para entrar no painel.</p>
+        <div class="field-group"><label for="nova-senha">Nova senha</label><input type="password" id="nova-senha" placeholder="Pelo menos 10 caracteres" required minlength="10" autocomplete="new-password"></div>
+        <div class="field-group"><label for="confirma-senha">Repita a nova senha</label><input type="password" id="confirma-senha" placeholder="Digite de novo" required minlength="10" autocomplete="new-password"></div>
+        <p class="form-erro" id="troca-erro" role="alert" hidden></p>
+        <div class="modal-footer"><button type="button" class="btn btn--ghost" id="btn-troca-cancelar">Cancelar</button><button type="submit" class="btn btn--primario" id="btn-troca-salvar">Salvar e entrar</button></div>
+      </form>
+    </div>
+  </div>
 
   <script src="js/hora.js"></script>
   <script src="js/ui.js"></script>

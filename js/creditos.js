@@ -2,8 +2,8 @@
    JES 2026 — creditos.js
    Rodapé com os créditos do projeto em TODAS as telas.
    Para alterar nomes ou logos, edite só o objeto abaixo.
-   Logos oficiais: coloque os arquivos em img/ com estes nomes
-   (se não existirem, aparece o nome em texto no lugar).
+   Logos oficiais: coloque os arquivos em img/ e preencha "arquivo"
+   (sem arquivo, aparece o nome em texto, sem requisitar imagem nenhuma).
    ===================================================== */
 (function () {
   'use strict';
@@ -13,8 +13,8 @@
     alunos: ['Enzo de Castro Santos', 'Gabriela Pedroso Ribeiro', 'Julia Sousa Menezes', 'Stella da Mota Xavier'],
     professores: ['Ricardo Caironi', 'André Luiz Santos Santos de Souza'],
     logos: [
-      { nome: 'SESI', arquivo: 'img/logo-sesi.png' },
-      { nome: 'SENAI', arquivo: 'img/logo-senai.png' }
+      { nome: 'SESI', arquivo: '' },   /* ex.: 'img/logo-sesi.png' quando o arquivo existir */
+      { nome: 'SENAI', arquivo: '' }   /* ex.: 'img/logo-senai.png' */
     ]
   };
 
@@ -29,6 +29,7 @@
 
   function html() {
     var logos = CREDITOS.logos.map(function (l) {
+      if (!l.arquivo) return '<span class="creditos__logo"><span class="creditos__logo-texto">' + esc(l.nome) + '</span></span>';
       return '<span class="creditos__logo"><img src="' + esc(l.arquivo) + '" alt="' + esc(l.nome) + '" height="30" data-nome="' + esc(l.nome) + '"></span>';
     }).join('');
     return '<div class="creditos">' +

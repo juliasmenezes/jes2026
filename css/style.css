@@ -2278,6 +2278,7 @@ input[type="number"] {
   inset: 0;
   z-index: -3;
   background: url('../img/banner.jpg') center 30% / cover no-repeat;
+  background-image: image-set(url('../img/banner.webp') type('image/webp'), url('../img/banner.jpg') type('image/jpeg'));
   animation: hero-zoom 22s ease-in-out infinite alternate;
 }
 

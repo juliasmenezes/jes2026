@@ -8,7 +8,13 @@
   <meta name="description" content="Placar ao vivo, lance a lance, tabela e classificação dos Jogos Estudantis SESI 2026.">
   <meta name="theme-color" content="#FFFFFF">
   <link rel="icon" type="image/png" href="img/logo-128.png">
-  <script>(function(){var t;try{t=localStorage.getItem('jes2026_categoria')}catch(e){}if(t!=='manha'&&t!=='tarde'&&t!=='fund'){t=new Date(Date.now()-10800000).getUTCHours()<12?'manha':'tarde'}document.documentElement.setAttribute('data-turno',t);var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',({manha:'#FFFFFF',tarde:'#0B0C0F',fund:'#B8040F'})[t])})();</script>
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+  <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js">
+  <link rel="modulepreload" href="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js">
+  <script src="js/tema-inicial.js"></script>
   <style>
     /* Moldura fixa do site: só segura o som e a página aberta dentro dela.
        Como ela nunca recarrega, a música não para ao trocar de tela. */
@@ -24,8 +30,9 @@
   <iframe id="app" name="app" title="JES 2026" allow="autoplay; fullscreen"></iframe>
   <div id="sonda-seguranca" aria-hidden="true"></div>
   <noscript>Ative o JavaScript para acompanhar os Jogos Estudantis SESI 2026.</noscript>
-  <script src="js/audio.js"></script>
-  <script src="js/shell.js"></script>
+  <script src="js/quadro.js"></script>
+  <script src="js/audio.js" defer></script>
+  <script src="js/shell.js" defer></script>
 </body>
 
 </html>

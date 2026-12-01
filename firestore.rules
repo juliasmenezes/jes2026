@@ -1,0 +1,176 @@
+rules_version = '2';
+
+// JES 2026 — regras do Firestore (contrato em docs/decisoes.md).
+// Autorização lê o doc usuarios/{uid} a cada requisição (não as claims do token):
+// rebaixar ou apagar alguém vale na hora.
+// Docs sem `categoria` contam como 'manha'.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Quem está pedindo ----------
+    function logado() {
+      return request.auth != null;
+    }
+    function caminhoPerfil() {
+      return /databases/$(database)/documents/usuarios/$(request.auth.uid);
+    }
+    function temPerfil() {
+      return logado() && exists(caminhoPerfil());
+    }
+    function perfil() {
+      return get(caminhoPerfil()).data;
+    }
+    // Enquanto trocar_senha for true, a pessoa não grava nada (só pode trocar a senha pela API)
+    function senhaEmDia() {
+      return perfil().get('trocar_senha', false) == false;
+    }
+    function ehMaster() {
+      return temPerfil() && perfil().get('role', '') == 'master' && senhaEmDia();
+    }
+    function ehMesario() {
+      return temPerfil() && perfil().get('role', '') == 'mesario' && senhaEmDia();
+    }
+    // Usuário sem categoria não tem acesso de mesário (a migração preenche 'ambas')
+    function atendeCategoria(cat) {
+      let minha = perfil().get('categoria', '');
+      return minha == 'ambas' || minha == cat;
+    }
+    function categoriaDe(dados) {
+      return dados.get('categoria', 'manha');
+    }
+
+    // ---------- Validação de campos ----------
+    // Campos que a gravação cria ou muda (create: todos; update: só os alterados)
+    function alterados() {
+      return resource == null
+        ? request.resource.data.keys().toSet()
+        : request.resource.data.diff(resource.data).affectedKeys();
+    }
+    function mudou(campo) {
+      return campo in alterados();
+    }
+    function inteiroNaoNegativo(campo) {
+      return !mudou(campo) || (request.resource.data[campo] is int && request.resource.data[campo] >= 0);
+    }
+    function textoAte(campo, max) {
+      return !mudou(campo) || (request.resource.data[campo] is string && request.resource.data[campo].size() <= max);
+    }
+    function categoriaValida() {
+      return !mudou('categoria') || request.resource.data.categoria in ['manha', 'tarde', 'fund'];
+    }
+    function corValida() {
+      return !mudou('cor') || (request.resource.data.cor is string && request.resource.data.cor.matches('^#[0-9a-fA-F]{6}$'));
+    }
+    function brasaoValido() {
+      let b = request.resource.data.get('brasao', '');
+      return !mudou('brasao') || b == '' || (b is string && b.size() <= 300000
+        && b.matches('^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$'));
+    }
+    function placaresValidos() {
+      return inteiroNaoNegativo('placar_a') && inteiroNaoNegativo('placar_b')
+        && inteiroNaoNegativo('set_a') && inteiroNaoNegativo('set_b')
+        && (!mudou('parciais') || (request.resource.data.parciais is list && request.resource.data.parciais.size() <= 20));
+    }
+
+    // Campos da mesa (único conjunto que o mesário pode mudar em `jogos`)
+    function camposMesa() {
+      return ['placar_a', 'placar_b', 'status', 'tempo_decorrido', 'timer_state', 'timer_started_at',
+              'periodo', 'pausa', 'set_a', 'set_b', 'parciais', 'finalizado_em'];
+    }
+    function mesaValida() {
+      return placaresValidos()
+        && (!mudou('status') || request.resource.data.status in ['EM BREVE', 'AO VIVO', 'PAUSADO', 'FINALIZADO'])
+        && (!mudou('timer_state') || request.resource.data.timer_state in ['running', 'paused', 'stopped'])
+        && textoAte('pausa', 40)
+        && (!mudou('periodo') || (request.resource.data.periodo is int && request.resource.data.periodo >= 0 && request.resource.data.periodo <= 50))
+        && (!mudou('tempo_decorrido') || request.resource.data.tempo_decorrido is number);
+    }
+
+    // Mesário pode atuar no jogo se a categoria do jogo for a sua (ou se a sua for 'ambas')
+    function mesarioNoJogo(jogoId) {
+      return ehMesario() && jogoId is string && jogoId.size() > 0 && jogoId.size() <= 200
+        && exists(/databases/$(database)/documents/jogos/$(jogoId))
+        && atendeCategoria(categoriaDe(get(/databases/$(database)/documents/jogos/$(jogoId)).data));
+    }
+
+    // ---------- Coleções ----------
+
+    // Usuários: nenhum acesso do navegador. Tudo passa por /api/usuarios.
+    match /usuarios/{uid} {
+      allow read, write: if false;
+    }
+
+    // Limite de tentativas de login: só backend.
+    match /_login_limites/{id} {
+      allow read, write: if false;
+    }
+
+    match /modalidades/{id} {
+      allow read: if true;
+      allow create, update: if ehMaster() && textoAte('nome', 100) && textoAte('genero', 20)
+        && corValida() && categoriaValida();
+      allow delete: if ehMaster();
+    }
+
+    match /equipes/{id} {
+      allow read: if true;
+      allow create, update: if ehMaster() && textoAte('nome', 100) && textoAte('turma', 100)
+        && brasaoValido() && categoriaValida();
+      allow delete: if ehMaster();
+    }
+
+    match /jogos/{id} {
+      allow read: if true;
+      allow create: if ehMaster() && placaresValidos() && categoriaValida();
+      allow delete: if ehMaster();
+      allow update: if (ehMaster() && placaresValidos() && categoriaValida())
+        || (ehMesario()
+            && atendeCategoria(categoriaDe(resource.data))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(camposMesa())
+            && mesaValida());
+    }
+
+    // Lances. `jogo_id` é o id puro do doc em `jogos` (sem o prefixo 'jogo-' do cliente).
+    // A categoria do lance é a do jogo (via get); o campo `categoria` do lance é aceito mas não decide nada.
+    match /eventos/{id} {
+      allow read: if true;
+      allow create: if (ehMaster() || mesarioNoJogo(request.resource.data.get('jogo_id', '')))
+        && request.resource.data.keys().hasOnly(['jogo_id', 'tipo', 'marco', 'time', 'descricao', 'minuto',
+                                                 'periodo', 'valor', 'timestamp', 'categoria'])
+        && request.resource.data.get('jogo_id', '') is string
+        && textoAte('tipo', 30) && textoAte('marco', 30) && textoAte('time', 5)
+        && textoAte('descricao', 500)
+        && categoriaValida();
+      allow delete: if ehMaster() || mesarioNoJogo(resource.data.get('jogo_id', ''));
+      allow update: if ehMaster();
+    }
+
+    match /pontos_jogos/{id} {
+      allow read: if true;
+      allow create, update: if ehMaster() && inteiroNaoNegativo('pontos') && textoAte('descricao', 500)
+        && categoriaValida();
+      allow delete: if ehMaster();
+    }
+
+    match /modalidade_regulamentos/{id} {
+      allow read: if true;
+      allow write: if ehMaster();
+    }
+
+    // Config: só o doc dos Valores Olímpicos publicados é público.
+    match /config/{id} {
+      allow read: if id == 'valores_olimpicos' || ehMaster();
+      allow write: if ehMaster();
+    }
+
+    // Lançamentos de Valores Olímpicos (com observação interna): só master.
+    match /valores_olimpicos/{id} {
+      allow read, write: if ehMaster();
+    }
+
+    // Qualquer outra coleção: fechada.
+    match /{documento=**} {
+      allow read, write: if false;
+    }
+  }
+}

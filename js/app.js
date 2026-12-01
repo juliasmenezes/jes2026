@@ -7,10 +7,9 @@
 
 import {
   collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, setDoc,
-  writeBatch, increment
+  writeBatch, increment, query, where
 } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 
-const SESSION_KEY = 'jes2026_session';
 const CATEGORIA_KEY = 'jes2026_categoria';
 
 var CATEGORIAS = ['manha', 'tarde', 'fund'];
@@ -33,13 +32,10 @@ var TURNOS = {
 /* ---- localStorage pode falhar (aba anônima, bloqueio de cookies) ---- */
 function _lerStorage(chave) { try { return localStorage.getItem(chave); } catch (e) { return null; } }
 function _gravarStorage(chave, valor) { try { localStorage.setItem(chave, valor); } catch (e) { /* sem persistência */ } }
-function _removerStorage(chave) { try { localStorage.removeItem(chave); } catch (e) { /* sem persistência */ } }
 
-/* Horário oficial de Brasília (js/hora.js corrige o relógio/fuso errado do aparelho) */
+/* Horário oficial de Brasília (js/hora.js corrige o relógio/fuso errado do aparelho).
+   As escritas usam o melhor ajuste disponível no momento, sem esperar a sincronização. */
 function _agora() { return window.JESHora ? window.JESHora.agora() : Date.now(); }
-
-/* Ações que gravam horário (cronômetro, lances) esperam a 1ª sincronização do relógio oficial */
-function _horaPronta() { return window.JESHora && window.JESHora.garantir ? window.JESHora.garantir(3500) : Promise.resolve(); }
 
 /* ---- Categoria ativa (manha, tarde ou fund) ---- */
 /* Primeira visita: o turno segue o relógio (antes do meio-dia = manhã) */
@@ -76,7 +72,6 @@ var _db = {
   modalidades: [],
   equipes: [],
   jogos: [],
-  usuarios: [],
   pontosJogos: [],
   valoresOlimpicos: [],   /* lançamentos de Valores Olímpicos: só o painel do organizador baixa */
   valoresConfig: {},      /* { manha: { liberado, totais }, tarde: {...}, fund: {...} }: público, só traz totais depois de liberado */
@@ -120,7 +115,8 @@ var _PROCESSADORES = {
   modalidades: function (snap) { _db.modalidades = snap.docs.map(_mapModalidade); },
   equipes: function (snap) { _db.equipes = snap.docs.map(_mapEquipe); },
   jogos: function (snap) {
-    _jogosDocs = snap.docs.map(function (d) { return { id: d.id, dados: d.data() }; });
+    _jogosDocs = snap.docs.filter(function (d) { return _idValido(d.id); })
+      .map(function (d) { return { id: d.id, dados: d.data() }; });
     _montarJogos();
   },
   eventos: function (snap) {
@@ -148,10 +144,8 @@ var _PROCESSADORES = {
     });
   },
   config: function (snap) {
-    _db.valoresConfig = {};
-    snap.docs.forEach(function (d) {
-      if (d.id === 'valores_olimpicos') _db.valoresConfig = _mapValoresConfig(d.data());
-    });
+    /* Escuta só o doc config/valores_olimpicos: a coleção inteira é negada ao público pelas regras */
+    _db.valoresConfig = snap.exists() ? _mapValoresConfig(snap.data()) : {};
     _valoresCarregados.config = true;
     _garantirHistoricoPublico();
   },
@@ -159,8 +153,7 @@ var _PROCESSADORES = {
     _db.valoresOlimpicos = snap.docs.map(_mapValor);
     _valoresCarregados.lancamentos = true;
     _garantirHistoricoPublico();
-  },
-  usuarios: function (snap) { _db.usuarios = snap.docs.map(_mapUsuario); }
+  }
 };
 
 /* Valores já liberados antes do histórico público existir: o painel do administrador
@@ -169,9 +162,7 @@ var _valoresCarregados = { config: false, lancamentos: false };
 var _historicoPublicado = {};
 function _garantirHistoricoPublico() {
   if (!_valoresCarregados.config || !_valoresCarregados.lancamentos) return;
-  if (document.documentElement.getAttribute('data-area') !== 'admin') return;
-  var sessao = getSession();
-  if (!sessao || sessao.role !== 'master') return;
+  if (!_ehPainel() || !isMaster()) return;
   CATEGORIAS.forEach(function (cat) {
     var c = _db.valoresConfig[cat];
     if (!c || !c.liberado || c.temHistorico || _historicoPublicado[cat]) return;
@@ -181,57 +172,93 @@ function _garantirHistoricoPublico() {
   });
 }
 
-/* Páginas públicas não baixam usuários nem os lançamentos de Valores Olímpicos
-   (eles só viram dado público quando o administrador libera os totais) */
-var _COLECOES_SO_ADMIN = ['usuarios', 'valores_olimpicos'];
-function _precisaUsuarios() {
+/* Coleções escutadas pela página: <html data-colecoes="modalidades equipes jogos ...">.
+   Sem o atributo (painel), escuta todas as públicas. "eventos:recentes" escuta só os lances
+   criados depois que a página abriu: bastam para os avisos de pontuação fora da aba Ao vivo,
+   sem baixar o histórico inteiro de lances (que cresce sem limite). "equipes:depois" escuta a
+   coleção inteira, mas sem segurar a abertura (ex.: brasões só usados nos avisos de lance).
+   Coleções com sufixo não seguram a abertura da interface.
+   Os lançamentos de Valores Olímpicos só são escutados no painel, por um administrador
+   (viram dado público apenas quando ele libera os totais). */
+var _COLECOES_PADRAO = ['modalidades', 'equipes', 'jogos', 'eventos', 'pontos_jogos', 'modalidade_regulamentos', 'config'];
+
+function _ehPainel() {
   return document.documentElement.getAttribute('data-area') === 'admin';
 }
 
+function _colecoesDaPagina() {
+  var attr = document.documentElement.getAttribute('data-colecoes');
+  var lista = attr === null ? _COLECOES_PADRAO.slice() : attr.split(/[\s,]+/).filter(Boolean);
+  return lista.map(function (item) {
+    var partes = item.split(':');
+    return { nome: partes[0], recentes: partes[1] === 'recentes', segura: !partes[1] };
+  }).filter(function (c) { return _PROCESSADORES[c.nome] && c.nome !== 'valores_olimpicos'; });
+}
+
+var _listenersIniciados = false;
+var _pendentes = [];
+
+function _marcarCarregada(nome) {
+  var i = _pendentes.indexOf(nome);
+  if (i === -1) return;
+  _pendentes.splice(i, 1);
+  if (_pendentes.length === 0) {
+    _db._loaded = true;
+    _fireReady();
+    _emitirSync();
+  }
+}
+
+function _escutar(db, nome, recentes) {
+  var alvo = nome === 'config'
+    ? doc(db, 'config', 'valores_olimpicos')
+    : recentes
+      ? query(collection(db, nome), where('timestamp', '>=', _agora()))
+      : collection(db, nome);
+  /* Só "jogos" acompanha metadados: é ele que diz se estamos em sincronia com o servidor */
+  var opcoes = { includeMetadataChanges: nome === 'jogos' };
+  onSnapshot(alvo, opcoes, function (snap) {
+    if (nome === 'jogos') {
+      var doServidor = !snap.metadata.fromCache;
+      var mudouConexao = doServidor !== _db._servidor;
+      _db._servidor = doServidor;
+      if (mudouConexao) _emitirSync();
+      if (_pendentes.indexOf(nome) === -1 && snap.docChanges().length === 0) {
+        if (mudouConexao && _readyFired) _notifySync();
+        return;
+      }
+    }
+    if (_erroLeitura && _erroLeitura.colecao === nome) { _erroLeitura = null; _emitirSync(); }
+    _PROCESSADORES[nome](snap);
+    _marcarCarregada(nome);
+    if (_readyFired) _notifySync();
+  }, function (err) {
+    /* Erro de LEITURA (rede, permissão): fica separado da falha ao salvar */
+    console.error('Erro ao sincronizar "' + nome + '":', err);
+    _erroLeitura = { colecao: nome, code: (err && err.code) || '' };
+    _emitirSync();
+    _marcarCarregada(nome);
+  });
+}
+
 function _iniciarListeners() {
+  if (_listenersIniciados) return;
+  _listenersIniciados = true;
   var db = getDb();
   if (!db) { _fireReady(); return; }
 
-  var colecoes = Object.keys(_PROCESSADORES).filter(function (nome) {
-    return _COLECOES_SO_ADMIN.indexOf(nome) === -1 || _precisaUsuarios();
-  });
-  var pendentes = colecoes.slice();
-
-  function marcarCarregada(nome) {
-    var i = pendentes.indexOf(nome);
-    if (i === -1) return;
-    pendentes.splice(i, 1);
-    if (pendentes.length === 0) {
-      _db._loaded = true;
-      _fireReady();
-      _emitirSync();
-    }
+  var colecoes = _colecoesDaPagina();
+  _pendentes = colecoes.filter(function (c) { return c.segura; }).map(function (c) { return c.nome; });
+  /* Lançamentos de Valores Olímpicos: só o administrador, no painel, com o login confirmado */
+  var comValores = _ehPainel() && isMaster();
+  if (comValores) _pendentes.push('valores_olimpicos');
+  if (_pendentes.length === 0) {
+    _db._loaded = true;
+    _fireReady();
+    _emitirSync();
   }
-
-  colecoes.forEach(function (nome) {
-    /* Só "jogos" acompanha metadados: é ele que diz se estamos em sincronia com o servidor */
-    var opcoes = { includeMetadataChanges: nome === 'jogos' };
-    onSnapshot(collection(db, nome), opcoes, function (snap) {
-      if (nome === 'jogos') {
-        var doServidor = !snap.metadata.fromCache;
-        var mudouConexao = doServidor !== _db._servidor;
-        _db._servidor = doServidor;
-        if (mudouConexao) _emitirSync();
-        if (pendentes.indexOf(nome) === -1 && snap.docChanges().length === 0) {
-          if (mudouConexao && _readyFired) _notifySync();
-          return;
-        }
-      }
-      _PROCESSADORES[nome](snap);
-      marcarCarregada(nome);
-      if (_readyFired) _notifySync();
-    }, function (err) {
-      console.error('Erro ao sincronizar "' + nome + '":', err);
-      _ultimoErro = err;
-      _emitirSync();
-      marcarCarregada(nome);
-    });
-  });
+  colecoes.forEach(function (c) { _escutar(db, c.nome, c.recentes); });
+  if (comValores) _escutar(db, 'valores_olimpicos', false);
 
   /* Segurança: libera a interface mesmo que a rede esteja muito lenta */
   setTimeout(function () {
@@ -250,14 +277,26 @@ function _montarJogos() {
   });
 }
 
+/* ---- Validação do que vem do banco (vai parar em atributos e estilos da página) ---- */
+var COR_PADRAO = '#E30613';
+var BRASAO_MAX_CHARS = 300000;
+/* Id de documento do Firestore usado em data-* e no id do jogo: só caracteres seguros */
+function _idValido(id) { return /^[A-Za-z0-9_-]{1,128}$/.test(String(id || '')); }
+function _corValida(cor) { return /^#[0-9a-fA-F]{6}$/.test(String(cor || '')); }
+/* Brasão: só imagem embutida PNG/JPEG/WebP em base64 e de tamanho limitado; o resto vira "sem brasão" */
+function brasaoValido(brasao) {
+  var b = String(brasao || '');
+  return b.length > 0 && b.length <= BRASAO_MAX_CHARS && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(b);
+}
+
 /* ---- Mapeadores (Firestore -> JS camelCase) ---- */
 function _mapModalidade(d) {
   var r = d.data();
-  return { id: d.id, nome: r.nome, genero: r.genero, cor: r.cor, categoria: r.categoria || 'manha' };
+  return { id: d.id, nome: r.nome, genero: r.genero, cor: _corValida(r.cor) ? r.cor : COR_PADRAO, categoria: r.categoria || 'manha' };
 }
 function _mapEquipe(d) {
   var r = d.data();
-  return { id: d.id, nome: r.nome, turma: r.turma || '', brasao: r.brasao || '', categoria: r.categoria || 'manha' };
+  return { id: d.id, nome: r.nome, turma: r.turma || '', brasao: brasaoValido(r.brasao) ? r.brasao : '', categoria: r.categoria || 'manha' };
 }
 function _mapJogo(docId, r) {
   return {
@@ -304,10 +343,6 @@ function _mapEvento(id, r) {
     valor: Number(r.valor) || (tipo === 'gol' || tipo === 'ponto' ? 1 : 0),
     timestamp: Number(r.timestamp) || 0
   };
-}
-function _mapUsuario(d) {
-  var r = d.data();
-  return { id: d.id, email: r.email, senha: r.senha, role: r.role, nome: r.nome, categoria: r.categoria || 'ambas' };
 }
 function _mapValor(d) {
   var r = d.data();
@@ -377,7 +412,8 @@ function _notifySync() {
 
 /* ---- Estado de sincronização (indicador "ao vivo / salvando / offline") ---- */
 var _escritasPendentes = 0;
-var _ultimoErro = null;
+var _ultimoErro = null;      /* falha de ESCRITA (salvar) */
+var _erroLeitura = null;     /* falha de LEITURA de um listener: { colecao, code } */
 
 function getEstadoSync() {
   return {
@@ -385,7 +421,8 @@ function getEstadoSync() {
     pendentes: _escritasPendentes,
     carregado: _db._loaded,
     servidor: _db._servidor,
-    erro: _ultimoErro
+    erro: _ultimoErro,
+    erroLeitura: _erroLeitura
   };
 }
 function _emitirSync() {
@@ -413,37 +450,176 @@ function _rastrear(promessa) {
   });
 }
 
-/* ---- Compatibilidade: initDB não faz nada ---- */
-function initDB() {}
+/* =====================================================
+   SESSÃO — Firebase Auth
+   O login (POST /api/login) devolve um custom token; o navegador entra com
+   signInWithCustomToken e a sessão passa a ser a do Firebase Auth. O papel e a
+   categoria vêm das claims do token (servem só para a interface: quem autoriza
+   de verdade são as regras do Firestore e a API, lendo o doc do usuário).
+   ===================================================== */
+var PAPEIS = ['master', 'mesario'];
+var CATEGORIAS_USUARIO = ['manha', 'tarde', 'fund', 'ambas'];
 
-/* ---- Sessão (continua em localStorage) ---- */
-function setSession(email, role, categoria) {
-  _gravarStorage(SESSION_KEY, JSON.stringify({ email: email, role: role || 'master', categoria: categoria || 'ambas', timestamp: _agora() }));
-}
-function getSession() {
-  var raw = _lerStorage(SESSION_KEY);
-  if (!raw) return null;
-  try { return JSON.parse(raw); } catch (e) { return null; }
-}
-function clearSession() {
-  _removerStorage(SESSION_KEY);
+var _sessao = null;          /* { uid, id, email, nome, role, categoria } ou null */
+var _authResolvido = false;
+var _resolverAuth;
+var authPronto = new Promise(function (ok) { _resolverAuth = ok; });
+
+function _sessaoDoToken(user, resultado) {
+  if (!user || !resultado) return null;
+  var c = resultado.claims || {};
+  /* Sem papel válido = sem acesso ao painel */
+  if (PAPEIS.indexOf(c.role) === -1) return null;
+  var email = String(c.email || user.email || '').toLowerCase();
+  var categoria = CATEGORIAS_USUARIO.indexOf(c.categoria) !== -1 ? c.categoria : (c.role === 'master' ? 'ambas' : 'manha');
+  return {
+    uid: user.uid,
+    id: user.uid,
+    email: email,
+    nome: String(c.nome || user.displayName || email.split('@')[0] || ''),
+    role: c.role,
+    categoria: categoria
+  };
 }
 
-/* ---- Helpers de usuários ---- */
-function getUsuarioAtual() {
-  var session = getSession();
-  if (!session) return null;
-  return _db.usuarios.find(function (c) { return c.email === session.email; }) || null;
+function _definirSessao(sessao) {
+  var antes = _sessao;
+  _sessao = sessao;
+  if (!_authResolvido) {
+    _authResolvido = true;
+    _resolverAuth(sessao);
+    return;
+  }
+  var mudou = !antes !== !sessao || (antes && sessao && (antes.uid !== sessao.uid || antes.role !== sessao.role || antes.categoria !== sessao.categoria));
+  if (mudou) window.dispatchEvent(new Event('jes2026-sessao-mudou'));
 }
-function isMaster() {
-  var user = getUsuarioAtual();
-  return Boolean(user && user.role === 'master');
-}
-function existeUsuarioComEmail(email, ignorarId) {
-  var alvo = String(email || '').trim().toLowerCase();
-  return _db.usuarios.some(function (u) {
-    return String(u.email || '').toLowerCase() === alvo && String(u.id) !== String(ignorarId || '');
+
+function _iniciarAuth() {
+  var fb = getFirebase();
+  if (!fb || !fb.precisaAuth || !fb.carregarAuth) { _definirSessao(null); return; }
+  fb.carregarAuth().then(function (fbAuth) {
+    fbAuth.onAuthStateChanged(function (user) {
+      if (!user) {
+        fbAuth.gravarDicaPainel(false);
+        _definirSessao(null);
+        return;
+      }
+      user.getIdTokenResult().then(function (resultado) {
+        var sessao = _sessaoDoToken(user, resultado);
+        fbAuth.gravarDicaPainel(Boolean(sessao));
+        _definirSessao(sessao);
+      }, function (err) {
+        console.warn('Sessão não confirmada:', err && err.code);
+        _definirSessao(null);
+      });
+    }, function (err) {
+      console.warn('Falha no Firebase Auth:', err && err.code);
+      _definirSessao(null);
+    });
+  }).catch(function (err) {
+    console.warn('Firebase Auth indisponível:', err);
+    _definirSessao(null);
   });
+}
+
+/* Cópia da sessão atual (síncrona; null antes de authPronto ou sem login válido) */
+function getSession() { return _sessao ? Object.assign({}, _sessao) : null; }
+
+/* Relê as claims do token (ex.: depois de o administrador mudar o próprio cadastro) */
+function atualizarSessao() {
+  var fb = getFirebase();
+  if (!fb || !fb.auth || !fb.auth.currentUser) return Promise.resolve(getSession());
+  var user = fb.auth.currentUser;
+  return user.getIdTokenResult(true).then(function (resultado) {
+    _definirSessao(_sessaoDoToken(user, resultado));
+    return getSession();
+  });
+}
+
+/* Sair: encerra a sessão do Firebase Auth neste navegador */
+function clearSession() {
+  var fb = getFirebase();
+  _sessao = null;
+  if (fb && fb.gravarDicaPainel) fb.gravarDicaPainel(false);
+  if (!fb || !fb.carregarAuth) return Promise.resolve();
+  return fb.carregarAuth().then(function (fbAuth) { return fbAuth.signOut(); }).catch(function (err) {
+    console.warn('Falha ao sair:', err && err.code);
+  });
+}
+
+function getUsuarioAtual() { return getSession(); }
+function isMaster() { return Boolean(_sessao && _sessao.role === 'master'); }
+
+/* =====================================================
+   API do backend (/api/*) — autenticada com o ID token do Firebase
+   Erro = Error com .status, .codigo ('credenciais', 'email_em_uso', 'rede'...) e .mensagem
+   ===================================================== */
+function _erroApi(status, codigo, mensagem) {
+  var err = new Error(mensagem || codigo || 'erro');
+  err.status = status;
+  err.codigo = codigo || 'erro';
+  err.mensagem = mensagem || '';
+  return err;
+}
+
+function chamarApi(metodo, caminho, corpo) {
+  var fb = getFirebase();
+  var obterToken = fb && fb.getIdToken ? fb.getIdToken(false) : Promise.resolve(null);
+  return obterToken.then(function (token) {
+    if (!token) throw _erroApi(401, 'sem_sessao', 'Sua sessão terminou. Entre de novo.');
+    var init = { method: metodo, headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' };
+    if (corpo !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(corpo);
+    }
+    return fetch(caminho, init).catch(function () {
+      throw _erroApi(0, 'rede', 'Sem conexão com o servidor.');
+    });
+  }).then(function (resp) {
+    if (resp.status === 204) return null;
+    return resp.json().catch(function () { return null; }).then(function (dados) {
+      if (!resp.ok) throw _erroApi(resp.status, dados && dados.erro, dados && dados.mensagem);
+      return dados;
+    });
+  });
+}
+
+/* ---- Usuários do painel (só administrador; nunca lidos direto do Firestore) ---- */
+var _usuarios = [];
+var _usuariosEstado = 'nao_carregado';   /* 'nao_carregado' | 'carregando' | 'ok' | 'erro' */
+var _usuariosPromessa = null;
+
+function _mapUsuarioApi(u) {
+  return {
+    id: String(u.uid || ''),
+    uid: String(u.uid || ''),
+    email: String(u.email || '').toLowerCase(),
+    nome: String(u.nome || ''),
+    role: PAPEIS.indexOf(u.role) !== -1 ? u.role : '',
+    categoria: CATEGORIAS_USUARIO.indexOf(u.categoria) !== -1 ? u.categoria : 'ambas',
+    trocarSenha: Boolean(u.trocarSenha)
+  };
+}
+
+function getUsuarios() { return _usuarios.slice(); }
+function getEstadoUsuarios() { return _usuariosEstado; }
+
+function carregarUsuarios() {
+  if (!isMaster()) return Promise.resolve([]);
+  if (_usuariosPromessa) return _usuariosPromessa;
+  if (_usuariosEstado !== 'ok') _usuariosEstado = 'carregando';
+  _usuariosPromessa = chamarApi('GET', '/api/usuarios').then(function (lista) {
+    _usuarios = (Array.isArray(lista) ? lista : []).map(_mapUsuarioApi).filter(function (u) { return u.uid; });
+    _usuariosEstado = 'ok';
+    return getUsuarios();
+  }, function (err) {
+    _usuariosEstado = 'erro';
+    throw err;
+  }).finally(function () {
+    _usuariosPromessa = null;
+    _notifySync();
+  });
+  return _usuariosPromessa;
 }
 
 /* =====================================================
@@ -682,17 +858,31 @@ function getModalidades() { return _filterCat(_db.modalidades); }
 function getRegulamentos() { return _db.regulamentos; }
 
 function getJogosAll() { return _db.jogos; }
-function getEquipesAll() { return _db.equipes; }
-function getModalidadesAll() { return _db.modalidades; }
 
 function getJogoById(id) {
   return _db.jogos.find(function (j) { return j.id === id; }) || null;
 }
-function getEquipeByNome(nome) {
-  return _db.equipes.find(function (e) { return e.nome === nome; }) || null;
+/* Nomes de equipe e de modalidade se repetem entre competições: a categoria desempata */
+function _mesmaCategoria(item, cat) {
+  var c = item.categoria || 'manha';
+  return c === cat || c === 'ambas';
+}
+function getEquipeByNome(nome, categoria) {
+  var cat = categoria || _categoriaAtual;
+  return _db.equipes.find(function (e) { return e.nome === nome && _mesmaCategoria(e, cat); }) || null;
+}
+function _modalidadePorNome(nome, genero, categoria) {
+  return _db.modalidades.find(function (m) {
+    return m.nome === nome && m.genero === genero && _mesmaCategoria(m, categoria || _categoriaAtual);
+  }) || null;
 }
 function getModalidadeDoJogo(jogo) {
-  return _db.modalidades.find(function (m) { return m.nome === jogo.modalidade && m.genero === jogo.genero; }) || null;
+  if (!jogo) return null;
+  if (jogo.modalidadeId) {
+    var porId = _db.modalidades.find(function (m) { return m.id === jogo.modalidadeId; });
+    if (porId) return porId;
+  }
+  return _modalidadePorNome(jogo.modalidade, jogo.genero, jogo.categoria || 'manha');
 }
 
 function getJogosHoje() {
@@ -829,6 +1019,7 @@ function _dadosEvento(jogo, dados) {
     minuto: dados.minuto != null ? dados.minuto : formatarTempoJogo(getTempoJogo(jogo)),
     periodo: dados.periodo || jogo.periodo || 1,
     valor: dados.valor || 0,
+    categoria: jogo.categoria || 'manha',
     timestamp: _agora()
   };
 }
@@ -840,7 +1031,6 @@ function _ultimoMarco(jogo, marco, periodo) {
 }
 
 async function iniciarPartida(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.status === 'FINALIZADO') return false;
   var batch = writeBatch(getDb());
@@ -853,7 +1043,6 @@ async function iniciarPartida(jogoId) {
 }
 
 async function retomarPartida(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.status !== 'PAUSADO') return false;
   return _rastrear(updateDoc(_refJogo(jogo), {
@@ -863,7 +1052,6 @@ async function retomarPartida(jogoId) {
 
 /* motivo: 'pausa' | 'tempo_tecnico' | 'fim_periodo' */
 async function pausarPartida(jogoId, motivo, time) {
-  await _horaPronta();
   motivo = motivo || 'pausa';
   if (motivo === 'fim_periodo') return encerrarPeriodo(jogoId);
   var jogo = _jogo(jogoId);
@@ -881,7 +1069,6 @@ async function pausarPartida(jogoId, motivo, time) {
 }
 
 async function encerrarPeriodo(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo) return false;
   if (getRegraJogo(jogo).tipo === 'sets') return encerrarSet(jogoId);
@@ -899,7 +1086,6 @@ async function encerrarPeriodo(jogoId) {
 
 /* Começa o próximo tempo/quarto/set (cronômetro do período recomeça do zero) */
 async function iniciarProximoPeriodo(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.status === 'FINALIZADO') return false;
   var regra = getRegraJogo(jogo);
@@ -918,7 +1104,6 @@ async function iniciarProximoPeriodo(jogoId) {
 
 /* Corrige um "fim de período" marcado sem querer */
 async function desfazerFimPeriodo(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.status !== 'PAUSADO' || jogo.pausa !== 'fim_periodo') return false;
   if (getRegraJogo(jogo).tipo === 'sets') return reabrirSet(jogoId);
@@ -930,7 +1115,6 @@ async function desfazerFimPeriodo(jogoId) {
 }
 
 async function finalizarPartida(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.status === 'FINALIZADO') return false;
   var regra = getRegraJogo(jogo);
@@ -970,7 +1154,6 @@ async function reabrirPartida(jogoId) {
 
 /* Ponto/gol/cesta. Em sets, conta o ponto do set atual (sem poluir o lance a lance) */
 async function registrarPonto(jogoId, time, valor) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || (time !== 'A' && time !== 'B')) return false;
   if (jogo.status === 'EM BREVE' || jogo.status === 'FINALIZADO') return false;
@@ -1017,7 +1200,6 @@ async function desfazerPonto(jogoId, time) {
 
 /* Lance sem pontuação: cartões, faltas, anotações */
 async function registrarLance(jogoId, tipo, time, descricao) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo) return false;
   var info = LANCES[tipo];
@@ -1028,7 +1210,6 @@ async function registrarLance(jogoId, tipo, time, descricao) {
 
 /* Fecha o set atual: grava a parcial e recalcula o placar de sets */
 async function encerrarSet(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.status === 'FINALIZADO' || jogo.status === 'EM BREVE') return false;
   if (getRegraJogo(jogo).tipo !== 'sets') return false;
@@ -1052,7 +1233,6 @@ async function encerrarSet(jogoId) {
 
 /* Desfaz o último set encerrado: devolve a parcial para o placar do set */
 async function reabrirSet(jogoId) {
-  await _horaPronta();
   var jogo = _jogo(jogoId);
   if (!jogo || jogo.parciais.length === 0 || jogo.status === 'FINALIZADO') return false;
   var ultimo = jogo.parciais[jogo.parciais.length - 1];
@@ -1109,81 +1289,23 @@ async function removerEvento(jogoId, eventoId) {
   return _rastrear(deleteDoc(doc(db, 'eventos', evento._dbId)));
 }
 
-/* ---- Compatibilidade com a API anterior do painel ---- */
-async function adicionarEvento(jogoId, tipo, time, descricao, minuto) {
-  await _horaPronta();
-  var jogo = _jogo(jogoId);
-  if (!jogo) return false;
-  var pontua = (tipo === 'gol' || tipo === 'ponto') && (time === 'A' || time === 'B');
-  var batch = writeBatch(getDb());
-  batch.set(_novoRefEvento(), _dadosEvento(jogo, { tipo: tipo, time: time, descricao: descricao, minuto: minuto || null, valor: pontua ? 1 : 0 }));
-  var upd = {};
-  if (pontua) upd[time === 'A' ? 'placar_a' : 'placar_b'] = increment(1);
-  if (jogo.status === 'EM BREVE') Object.assign(upd, { status: 'AO VIVO', timer_state: 'running', timer_started_at: _agora() });
-  if (Object.keys(upd).length) batch.update(_refJogo(jogo), upd);
-  return _rastrear(batch.commit());
-}
-async function iniciarTemporizadorJogo(id) {
-  var jogo = _jogo(id);
-  if (!jogo) return false;
-  if (jogo.status === 'EM BREVE') return iniciarPartida(id);
-  if (jogo.status === 'PAUSADO' && jogo.pausa === 'fim_periodo') return iniciarProximoPeriodo(id);
-  return retomarPartida(id);
-}
-async function pausarTemporizadorJogo(id) { return pausarPartida(id, 'pausa'); }
-async function finalizarTemporizadorJogo(id) { return finalizarPartida(id); }
-async function limparEventos(jogoId) { return zerarPartida(jogoId); }
-
-async function atualizarPlacarJogo(jogoId, placarA, placarB) {
-  var jogo = _jogo(jogoId);
-  if (!jogo) return false;
-  return _rastrear(updateDoc(_refJogo(jogo), {
-    placar_a: Math.max(0, parseInt(placarA, 10) || 0),
-    placar_b: Math.max(0, parseInt(placarB, 10) || 0)
-  }));
-}
-
-async function atualizarResultado(id, placarA, placarB, status) {
-  var jogo = _jogo(id);
-  if (!jogo) return false;
-  var row = Object.assign({
-    placar_a: Math.max(0, parseInt(placarA, 10) || 0),
-    placar_b: Math.max(0, parseInt(placarB, 10) || 0),
-    status: status
-  }, _camposTimerParaStatus(jogo, status));
-  if (status === 'FINALIZADO' && jogo.status !== 'FINALIZADO') row.finalizado_em = _agora();
-  if (status !== 'PAUSADO') row.pausa = '';
-  return _rastrear(updateDoc(_refJogo(jogo), row));
-}
-
-async function alterarStatusJogo(id, status) {
-  await _horaPronta();
-  var jogo = _jogo(id);
-  if (!jogo) return false;
-  var row = Object.assign({ status: status }, _camposTimerParaStatus(jogo, status));
-  if (status === 'FINALIZADO' && jogo.status !== 'FINALIZADO') row.finalizado_em = _agora();
-  if (status !== 'PAUSADO') row.pausa = '';
-  return _rastrear(updateDoc(_refJogo(jogo), row));
-}
-
 /* ---- CRUD Modalidades ---- */
 async function criarModalidade(dados) {
-  var row = { nome: dados.nome.trim(), genero: dados.genero, cor: dados.cor || '#E30613', categoria: dados.categoria || _categoriaAtual };
+  var row = { nome: dados.nome.trim(), genero: dados.genero, cor: _corValida(dados.cor) ? dados.cor : COR_PADRAO, categoria: dados.categoria || _categoriaAtual };
   return _rastrear(addDoc(collection(getDb(), 'modalidades'), row));
 }
 
 /* Renomear a modalidade também atualiza os jogos já cadastrados com ela */
 async function atualizarModalidade(id, dados) {
   var db = getDb();
-  var row = { nome: dados.nome.trim(), genero: dados.genero, cor: dados.cor || '#E30613' };
-  var batch = writeBatch(db);
-  batch.update(doc(db, 'modalidades', id), row);
+  var row = { nome: dados.nome.trim(), genero: dados.genero, cor: _corValida(dados.cor) ? dados.cor : COR_PADRAO };
+  var operacoes = [function (b) { b.update(doc(db, 'modalidades', id), row); }];
   _db.jogos.forEach(function (jogo) {
     if (jogo.modalidadeId === id && (jogo.modalidade !== row.nome || jogo.genero !== row.genero)) {
-      batch.update(_refJogo(jogo), { modalidade: row.nome, genero: row.genero });
+      operacoes.push(function (b) { b.update(_refJogo(jogo), { modalidade: row.nome, genero: row.genero }); });
     }
   });
-  return _rastrear(batch.commit());
+  return _rastrear(_gravarEmLotes(db, operacoes));
 }
 
 function modalidadeEmUso(id) {
@@ -1199,9 +1321,23 @@ async function apagarModalidade(id) {
   return true;
 }
 
+/* Um lote do Firestore aceita até 500 operações: divide em lotes de 450.
+   Cada operação é uma função que recebe o lote (batch) e grava nele. */
+var LOTE_MAX = 450;
+function _gravarEmLotes(db, operacoes) {
+  var lotes = [];
+  for (var i = 0; i < operacoes.length; i += LOTE_MAX) lotes.push(operacoes.slice(i, i + LOTE_MAX));
+  if (lotes.length === 0) return Promise.resolve();
+  return Promise.all(lotes.map(function (lote) {
+    var batch = writeBatch(db);
+    lote.forEach(function (op) { op(batch); });
+    return batch.commit();
+  }));
+}
+
 /* ---- CRUD Equipes ---- */
 async function criarEquipe(nome, turma, brasao, categoria) {
-  var row = { nome: nome.trim(), turma: (turma || '').trim(), brasao: brasao || '', categoria: categoria || _categoriaAtual };
+  var row = { nome: nome.trim(), turma: (turma || '').trim(), brasao: brasaoValido(brasao) ? brasao : '', categoria: categoria || _categoriaAtual };
   return _rastrear(addDoc(collection(getDb(), 'equipes'), row));
 }
 
@@ -1212,10 +1348,9 @@ async function atualizarEquipe(id, dados) {
   var row = {};
   if (dados.nome !== undefined) row.nome = dados.nome.trim();
   if (dados.turma !== undefined) row.turma = dados.turma.trim();
-  if (dados.brasao !== undefined) row.brasao = dados.brasao;
+  if (dados.brasao !== undefined) row.brasao = brasaoValido(dados.brasao) ? dados.brasao : '';
   if (dados.categoria !== undefined) row.categoria = dados.categoria;
-  var batch = writeBatch(db);
-  batch.update(doc(db, 'equipes', id), row);
+  var operacoes = [function (b) { b.update(doc(db, 'equipes', id), row); }];
   if (equipe && row.nome && row.nome !== equipe.nome) {
     var antigo = equipe.nome;
     _db.jogos.forEach(function (jogo) {
@@ -1223,26 +1358,62 @@ async function atualizarEquipe(id, dados) {
       var upd = {};
       if (jogo.timeA === antigo) upd.time_a = row.nome;
       if (jogo.timeB === antigo) upd.time_b = row.nome;
-      if (Object.keys(upd).length) batch.update(_refJogo(jogo), upd);
+      if (Object.keys(upd).length) operacoes.push(function (b) { b.update(_refJogo(jogo), upd); });
     });
     _db.pontosJogos.forEach(function (p) {
-      if (p.equipeNome === antigo && p.categoria === equipe.categoria) batch.update(doc(db, 'pontos_jogos', p.id), { equipe_nome: row.nome });
+      if (p.equipeNome === antigo && p.categoria === equipe.categoria) operacoes.push(function (b) { b.update(doc(db, 'pontos_jogos', p.id), { equipe_nome: row.nome }); });
     });
     _db.valoresOlimpicos.forEach(function (v) {
-      if (v.equipeNome === antigo && v.categoria === equipe.categoria) batch.update(doc(db, 'valores_olimpicos', v.id), { equipe_nome: row.nome });
+      if (v.equipeNome === antigo && v.categoria === equipe.categoria) operacoes.push(function (b) { b.update(doc(db, 'valores_olimpicos', v.id), { equipe_nome: row.nome }); });
     });
     var publicado = getValoresPublicados(equipe.categoria);
     if (publicado.liberado) {
       var totais = Object.assign({}, publicado.totais);
       if (Object.prototype.hasOwnProperty.call(totais, antigo)) { totais[row.nome] = totais[antigo]; delete totais[antigo]; }
-      _gravarBlocoValores(batch, equipe.categoria, _blocoValores(true, totais, publicado.liberadoEm, _historicoValores(equipe.categoria, { renomear: { antigo: antigo, novo: row.nome } })));
+      var bloco = _blocoValores(true, totais, publicado.liberadoEm, _historicoValores(equipe.categoria, { renomear: { antigo: antigo, novo: row.nome } }));
+      operacoes.push(function (b) { _gravarBlocoValores(b, equipe.categoria, bloco); });
     }
   }
-  return _rastrear(batch.commit());
+  return _rastrear(_gravarEmLotes(db, operacoes));
 }
 
+/* O que ainda aponta para a equipe (para avisar antes de apagar) */
+function getVinculosEquipe(id) {
+  var equipe = _db.equipes.find(function (e) { return e.id === id; });
+  if (!equipe) return { pontos: 0, valores: 0 };
+  return {
+    pontos: _db.pontosJogos.filter(function (p) { return p.equipeNome === equipe.nome && p.categoria === equipe.categoria; }).length,
+    valores: _db.valoresOlimpicos.filter(function (v) { return v.equipeNome === equipe.nome && v.categoria === equipe.categoria; }).length
+  };
+}
+
+/* Apaga a equipe e o que só existe por causa dela: pontos de classificação e Valores Olímpicos.
+   Jogos continuam na agenda com o nome (fazem parte da súmula). */
 async function apagarEquipe(id) {
-  return _rastrear(deleteDoc(doc(getDb(), 'equipes', id)));
+  var db = getDb();
+  var equipe = _db.equipes.find(function (e) { return e.id === id; });
+  var operacoes = [];
+  if (equipe) {
+    var removidos = {};
+    _db.pontosJogos.forEach(function (p) {
+      if (p.equipeNome === equipe.nome && p.categoria === equipe.categoria) operacoes.push(function (b) { b.delete(doc(db, 'pontos_jogos', p.id)); });
+    });
+    _db.valoresOlimpicos.forEach(function (v) {
+      if (v.equipeNome !== equipe.nome || v.categoria !== equipe.categoria) return;
+      removidos[v.id] = true;
+      operacoes.push(function (b) { b.delete(doc(db, 'valores_olimpicos', v.id)); });
+    });
+    var publicado = getValoresPublicados(equipe.categoria);
+    if (publicado.liberado) {
+      var totais = Object.assign({}, publicado.totais);
+      delete totais[equipe.nome];
+      var historico = _historicoValores(equipe.categoria).filter(function (h) { return !removidos[h.id] && h.equipe !== equipe.nome; });
+      var bloco = _blocoValores(true, totais, publicado.liberadoEm, historico);
+      operacoes.push(function (b) { _gravarBlocoValores(b, equipe.categoria, bloco); });
+    }
+  }
+  operacoes.push(function (b) { b.delete(doc(db, 'equipes', id)); });
+  return _rastrear(_gravarEmLotes(db, operacoes));
 }
 
 /* ---- CRUD Jogos ---- */
@@ -1252,8 +1423,8 @@ function _validarParciais(parciais) {
 }
 
 async function criarJogo(dados) {
-  await _horaPronta();
-  var mod = _db.modalidades.find(function (m) { return m.nome === dados.modalidade && m.genero === dados.genero; });
+  var categoria = dados.categoria || _categoriaAtual;
+  var mod = _modalidadePorNome(dados.modalidade, dados.genero, categoria);
   var status = dados.status || 'EM BREVE';
   var row = {
     modalidade_id: mod ? mod.id : null,
@@ -1267,7 +1438,7 @@ async function criarJogo(dados) {
     placar_a: Math.max(0, parseInt(dados.placarA, 10) || 0),
     placar_b: Math.max(0, parseInt(dados.placarB, 10) || 0),
     status: status,
-    categoria: dados.categoria || _categoriaAtual,
+    categoria: categoria,
     tempo_decorrido: 0,
     timer_state: status === 'AO VIVO' ? 'running' : status === 'FINALIZADO' ? 'stopped' : 'paused',
     timer_started_at: status === 'AO VIVO' ? _agora() : null,
@@ -1293,7 +1464,7 @@ async function atualizarJogo(id, dados) {
   var jogo = _jogo(id);
   if (!jogo) return false;
   var status = dados.status || jogo.status;
-  var mod = _db.modalidades.find(function (m) { return m.nome === dados.modalidade && m.genero === dados.genero; });
+  var mod = _modalidadePorNome(dados.modalidade, dados.genero, jogo.categoria || 'manha');
   var row = Object.assign({
     modalidade: dados.modalidade,
     genero: dados.genero,
@@ -1323,43 +1494,46 @@ async function atualizarJogo(id, dados) {
   return _rastrear(updateDoc(_refJogo(jogo), row));
 }
 
+/* Apaga o jogo e TODOS os lances dele (em lotes; o jogo sai no último) */
 async function apagarJogo(id) {
   var jogo = _jogo(id);
   if (!jogo) return false;
   var db = getDb();
-  var batch = writeBatch(db);
-  /* Lances do jogo saem junto, no mesmo lote */
-  jogo.eventos.slice(0, 450).forEach(function (ev) { batch.delete(doc(db, 'eventos', ev._dbId)); });
-  batch.delete(_refJogo(jogo));
-  return _rastrear(batch.commit());
+  var operacoes = jogo.eventos.map(function (ev) {
+    return function (b) { b.delete(doc(db, 'eventos', ev._dbId)); };
+  });
+  operacoes.push(function (b) { b.delete(_refJogo(jogo)); });
+  return _rastrear(_gravarEmLotes(db, operacoes));
 }
 
-/* ---- CRUD Usuários ---- */
+/* ---- CRUD Usuários (pela API: senha nunca passa pelo Firestore) ---- */
+function _dadosUsuarioApi(dados, parcial) {
+  var corpo = {};
+  if (dados.email) corpo.email = String(dados.email).trim().toLowerCase();
+  if (dados.nome) corpo.nome = String(dados.nome).trim();
+  if (dados.role) corpo.role = dados.role;
+  if (dados.categoria) corpo.categoria = dados.categoria;
+  if (dados.senha) corpo.senha = dados.senha;
+  if (!parcial && !corpo.nome && corpo.email) corpo.nome = corpo.email.split('@')[0];
+  return corpo;
+}
+
 async function criarUsuario(dados) {
-  if (existeUsuarioComEmail(dados.email)) return false;
-  var row = {
-    email: dados.email.trim(),
-    senha: dados.senha,
-    role: dados.role || 'mesario',
-    nome: dados.nome || dados.email.split('@')[0],
-    categoria: dados.categoria || 'ambas'
-  };
-  await _rastrear(addDoc(collection(getDb(), 'usuarios'), row));
-  return true;
+  var resp = await chamarApi('POST', '/api/usuarios', _dadosUsuarioApi(dados, false));
+  carregarUsuarios().catch(function () { /* a lista mostra o erro */ });
+  return resp;
 }
 
 async function atualizarUsuario(id, dados) {
-  var row = {};
-  if (dados.email) row.email = dados.email.trim();
-  if (dados.senha) row.senha = dados.senha;
-  if (dados.role) row.role = dados.role;
-  if (dados.nome) row.nome = dados.nome.trim();
-  if (dados.categoria) row.categoria = dados.categoria;
-  return _rastrear(updateDoc(doc(getDb(), 'usuarios', id), row));
+  await chamarApi('PATCH', '/api/usuarios?uid=' + encodeURIComponent(id), _dadosUsuarioApi(dados, true));
+  carregarUsuarios().catch(function () { /* a lista mostra o erro */ });
+  return true;
 }
 
 async function apagarUsuario(id) {
-  return _rastrear(deleteDoc(doc(getDb(), 'usuarios', id)));
+  await chamarApi('DELETE', '/api/usuarios?uid=' + encodeURIComponent(id));
+  carregarUsuarios().catch(function () { /* a lista mostra o erro */ });
+  return true;
 }
 
 /* ---- Pontos (classificação) ---- */
@@ -1495,19 +1669,23 @@ async function ocultarValores() {
 
 /* ---- Expor funções globalmente (app.js é module, outros scripts não são) ---- */
 Object.assign(window, {
-  _db: _db,
   TURNOS: TURNOS,
   LANCES: LANCES,
   onReady: onReady,
   onSync: onSync,
-  initDB: initDB,
   getEstadoSync: getEstadoSync,
-  setSession: setSession,
   getSession: getSession,
   clearSession: clearSession,
+  atualizarSessao: atualizarSessao,
+  authPronto: authPronto,
+  chamarApi: chamarApi,
+  getUsuarios: getUsuarios,
+  getEstadoUsuarios: getEstadoUsuarios,
+  carregarUsuarios: carregarUsuarios,
+  brasaoValido: brasaoValido,
+  getVinculosEquipe: getVinculosEquipe,
   getUsuarioAtual: getUsuarioAtual,
   isMaster: isMaster,
-  existeUsuarioComEmail: existeUsuarioComEmail,
   hojeISO: hojeISO,
   getJogos: getJogos,
   getEquipes: getEquipes,
@@ -1523,8 +1701,6 @@ Object.assign(window, {
   getHistorico: getHistorico,
   getPontosPorEquipe: getPontosPorEquipe,
   getJogosAll: getJogosAll,
-  getEquipesAll: getEquipesAll,
-  getModalidadesAll: getModalidadesAll,
   getCategoria: getCategoria,
   setCategoria: setCategoria,
   getTurno: getTurno,
@@ -1565,16 +1741,8 @@ Object.assign(window, {
   apagarEquipe: apagarEquipe,
   criarJogo: criarJogo,
   atualizarJogo: atualizarJogo,
-  atualizarResultado: atualizarResultado,
-  alterarStatusJogo: alterarStatusJogo,
-  iniciarTemporizadorJogo: iniciarTemporizadorJogo,
-  pausarTemporizadorJogo: pausarTemporizadorJogo,
-  finalizarTemporizadorJogo: finalizarTemporizadorJogo,
   apagarJogo: apagarJogo,
-  adicionarEvento: adicionarEvento,
   removerEvento: removerEvento,
-  limparEventos: limparEventos,
-  atualizarPlacarJogo: atualizarPlacarJogo,
   criarUsuario: criarUsuario,
   atualizarUsuario: atualizarUsuario,
   apagarUsuario: apagarUsuario,
@@ -1593,9 +1761,16 @@ Object.assign(window, {
 /* Iniciada quando o firebase-setup carrega — mas como ambos são modules,
    o evento pode disparar antes deste script registrar o listener.
    Por isso checamos se o Firebase já está pronto.
-   (Fica no fim do módulo: tudo acima já está definido quando os listeners sobem) */
+   (Fica no fim do módulo: tudo acima já está definido quando os listeners sobem)
+   Páginas públicas escutam os dados na hora (leitura pública, sem esperar o login);
+   o painel espera a sessão do Firebase Auth para saber o papel antes de escutar. */
+function _iniciar() {
+  _iniciarAuth();
+  if (_ehPainel()) authPronto.then(_iniciarListeners);
+  else _iniciarListeners();
+}
 if (window.__firebase) {
-  _iniciarListeners();
+  _iniciar();
 } else {
-  window.addEventListener('firebase-ready', _iniciarListeners);
+  window.addEventListener('firebase-ready', _iniciar, { once: true });
 }

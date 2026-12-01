@@ -1,0 +1,12 @@
+# Arquivos do repositório que não devem ser publicados no site
+docs/
+scripts/
+tests/
+*.md
+firestore.rules
+firebase.json
+.firebaserc
+*.log
+.env
+.env.*
+.github/

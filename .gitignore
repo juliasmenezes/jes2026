@@ -1,0 +1,14 @@
+# Dependências e build
+node_modules/
+.vercel
+
+# Segredos: nunca versionar
+.env*
+*service-account*.json
+*serviceAccount*.json
+*-firebase-adminsdk-*.json
+
+# Logs do emulador
+firestore-debug.log
+firebase-debug.log
+.claude/

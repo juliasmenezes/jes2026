@@ -3,16 +3,7 @@
    Regulamentos das modalidades via Firestore
    ===================================================== */
 
-function initRegulamentos() {
-  /* no-op: dados carregados via app.js _loadAllFromFirestore */
-}
-
-function getRegulamentos() {
-  if (typeof window._db !== 'undefined' && window._db.regulamentos) {
-    return window._db.regulamentos;
-  }
-  return {};
-}
+/* Leitura: getRegulamentos() vem do app.js (cache alimentado em tempo real) */
 
 async function salvarRegulamento(modalidade, dados) {
   var fb = window.__firebase;
@@ -43,9 +34,7 @@ async function salvarRegulamento(modalidade, dados) {
     });
   }
 
-  if (typeof _db !== 'undefined') {
-    _db.regulamentos[modalidade] = { visaoGeral: visaoGeral, regras: regrasLimpar };
-  }
+  /* O listener de modalidade_regulamentos atualiza o cache; o evento só antecipa o redesenho */
   window.dispatchEvent(new Event('jes2026-data-changed'));
 }
 
@@ -61,9 +50,6 @@ async function apagarRegulamento(modalidade) {
     await deleteDoc(snap.docs[i].ref);
   }
 
-  if (typeof _db !== 'undefined') {
-    delete _db.regulamentos[modalidade];
-  }
   window.dispatchEvent(new Event('jes2026-data-changed'));
 }
 
@@ -83,4 +69,3 @@ function getRegulamentoIcon(name) {
 window.salvarRegulamento = salvarRegulamento;
 window.apagarRegulamento = apagarRegulamento;
 window.getRegulamentoIcon = getRegulamentoIcon;
-window.getRegulamentos = getRegulamentos;

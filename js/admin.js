@@ -19,8 +19,6 @@ var filtrosJogos = { busca: '', modalidade: 'all', periodo: 'all', status: 'all'
 var MARCOS_FIXOS = ['inicio', 'fim', 'fim_periodo', 'inicio_periodo', 'fim_set'];
 
 document.addEventListener('DOMContentLoaded', function () {
-  if (!getSession()) { window.location.href = 'login.html'; return; }
-
   initTurnoSwitch();
   initSyncPill();
   configurarNavegacao();
@@ -31,52 +29,82 @@ document.addEventListener('DOMContentLoaded', function () {
   configurarCadastros();
   configurarModais();
 
-  onReady(function () {
-    var user = getUsuarioAtual();
-    if (!user) {
-      if ((_db.usuarios || []).length === 0) {
-        /* Banco inacessível (rede): mantém a sessão e oferece nova tentativa */
-        ocultarLoader();
-        document.getElementById('live-panel').innerHTML = htmlVazio('Sem conexão com o banco de dados', 'Verifique a internet e tente de novo.', {
-          icone: 'wifi_off',
-          acaoHtml: '<button type="button" class="btn btn--primario" onclick="window.location.reload()">Tentar de novo</button>'
-        });
-        return;
-      }
-      clearSession();
-      window.location.href = 'login.html';
-      return;
-    }
-
-    if (user.role !== 'master' && user.categoria && user.categoria !== 'ambas' && getCategoria() !== user.categoria) {
-      setCategoria(user.categoria);
-    }
-    aplicarPermissoes(user);
-    preencherUsuario(user);
-    renderTudo();
-    ocultarLoader();
-
-    onSync(renderTudo);
-    window.addEventListener('jes2026-categoria-changed', function () {
-      var jogo = jogoSelecionadoLive ? getJogoById(jogoSelecionadoLive) : null;
-      if (jogo && jogo.categoria !== getCategoria() && jogo.categoria !== 'ambas') jogoSelecionadoLive = null;
-      equipeDetalheSelecionada = null;
-      equipeValoresSelecionada = null;
+  /* Guarda da página: espera o Firebase Auth restaurar a sessão. Sem usuário com papel
+     válido (master/mesário nas claims do token), volta para o login. */
+  authPronto.then(function (sessao) {
+    if (!sessao) { window.location.href = 'login.html'; return; }
+    /* Sessão encerrada ou papel alterado em outra aba / pelo administrador */
+    window.addEventListener('jes2026-sessao-mudou', function () {
+      var atual = getUsuarioAtual();
+      if (!atual) { window.location.href = 'login.html'; return; }
+      aplicarPermissoes(atual);
+      preencherUsuario(atual);
       renderTudo();
     });
-    setInterval(atualizarRelogios, 1000);
-    avisarRelogioDoAparelho();
-    atualizarTooltipHora();
-    setInterval(atualizarTooltipHora, 15000);
+    onReady(iniciarPainel);
   });
 
   document.getElementById('btn-sair').addEventListener('click', async function () {
     var ok = await confirmarAcao({ titulo: 'Sair do painel?', texto: 'Para controlar partidas de novo será preciso entrar com e-mail e senha.', confirmar: 'Sair', icone: 'sair' });
     if (!ok) return;
-    clearSession();
+    await clearSession();
     window.location.href = 'home.html';
   });
 });
+
+/* Painel aberto: dados carregados e sessão confirmada */
+function iniciarPainel() {
+  var user = getUsuarioAtual();
+  if (!user) { window.location.href = 'login.html'; return; }
+
+  var estado = getEstadoSync();
+  if (estado.erroLeitura && estado.erroLeitura.code === 'permission-denied' && !getJogosAll().length) {
+    /* As regras do Firestore recusaram a leitura: a conta não tem acesso (ou foi revogada) */
+    ocultarLoader();
+    mostrarFalhaDeAcesso('Sem permissão para acessar os dados', 'Sua conta não tem acesso a esta área agora. Entre de novo ou fale com o administrador.', 'Entrar de novo', function () {
+      clearSession().then(function () { window.location.href = 'login.html'; });
+    });
+    return;
+  }
+  if (!estado.servidor && !getJogosAll().length && !getModalidades().length) {
+    /* Banco inacessível (rede): mantém a sessão e oferece nova tentativa */
+    ocultarLoader();
+    mostrarFalhaDeAcesso('Sem conexão com o banco de dados', 'Verifique a internet e tente de novo.', 'Tentar de novo', function () { window.location.reload(); });
+    return;
+  }
+
+  if (user.role !== 'master' && user.categoria && user.categoria !== 'ambas' && getCategoria() !== user.categoria) {
+    setCategoria(user.categoria);
+  }
+  aplicarPermissoes(user);
+  preencherUsuario(user);
+  renderTudo();
+  ocultarLoader();
+
+  onSync(renderTudo);
+  window.addEventListener('jes2026-categoria-changed', function () {
+    var jogo = jogoSelecionadoLive ? getJogoById(jogoSelecionadoLive) : null;
+    if (jogo && jogo.categoria !== getCategoria() && jogo.categoria !== 'ambas') jogoSelecionadoLive = null;
+    equipeDetalheSelecionada = null;
+    equipeValoresSelecionada = null;
+    renderTudo();
+  });
+  setInterval(atualizarRelogios, 1000);
+  avisarRelogioDoAparelho();
+  atualizarTooltipHora();
+  setInterval(atualizarTooltipHora, 15000);
+}
+
+/* Tela de falha (sem conexão / sem permissão) com um botão de ação ligado por listener */
+function mostrarFalhaDeAcesso(titulo, texto, rotulo, aoClicar) {
+  var painel = document.getElementById('live-panel');
+  painel.innerHTML = htmlVazio(titulo, texto, {
+    icone: 'wifi_off',
+    acaoHtml: '<button type="button" class="btn btn--primario" data-falha-acao>' + escapeHtml(rotulo) + '</button>'
+  });
+  var btn = painel.querySelector('[data-falha-acao]');
+  if (btn) btn.addEventListener('click', aoClicar);
+}
 
 function aplicarPermissoes(user) {
   var master = user.role === 'master';
@@ -270,7 +298,7 @@ function htmlPartidaCard(jogo, comData) {
   var rodape = comData
     ? icone('calendario') + escapeHtml(formatDateShort(jogo.data) + ' · ' + jogo.horario)
     : icone('local') + escapeHtml(jogo.local || 'Local a definir');
-  return '<button type="button" class="partida-card is-' + statusClasse(jogo) + '" data-abrir-jogo="' + jogo.id + '">' +
+  return '<button type="button" class="partida-card is-' + statusClasse(jogo) + '" data-abrir-jogo="' + escapeHtml(jogo.id) + '">' +
     '<span class="partida-card__topo">' + htmlChipModalidade(jogo) + htmlStatus(jogo) + '</span>' +
     '<span class="partida-card__times">' +
       '<span class="partida-card__time">' + htmlBrasao(jogo.timeA, 'brasao--md') + '<b>' + escapeHtml(jogo.timeA) + '</b></span>' +
@@ -349,7 +377,7 @@ function htmlMesaPlacar(jogo) {
       '<span class="placar__periodo">' + escapeHtml(rotulo) + '</span>' +
       '<div class="mesa__numeros">' + htmlNumeroPlacar(chave + ':a', numA) + '<span class="placar__sep">:</span>' + htmlNumeroPlacar(chave + ':b', numB) + '</div>' +
       (regra.cronometro
-        ? '<span class="mesa__relogio' + (jogo.status === 'AO VIVO' ? ' is-correndo' : '') + '">' + icone('relogio') + '<span data-relogio="' + jogo.id + '"></span></span>'
+        ? '<span class="mesa__relogio' + (jogo.status === 'AO VIVO' ? ' is-correndo' : '') + '">' + icone('relogio') + '<span data-relogio="' + escapeHtml(jogo.id) + '"></span></span>'
         : '<span class="mesa__relogio mesa__relogio--sets">Sets <b>' + jogo.placarA + ' × ' + jogo.placarB + '</b></span>') +
       (sets ? htmlParciais(jogo, false) : '') +
     '</div>' +
@@ -837,11 +865,11 @@ function renderAgenda() {
 
 function htmlAgendaLinha(jogo) {
   var encerrado = jogo.status === 'FINALIZADO';
-  var acoes = '<button type="button" class="btn btn--sm ' + (encerrado ? 'btn--ghost' : 'btn--primario-suave') + '" data-acao-jogo="controlar" data-id="' + jogo.id + '" title="' + (encerrado ? 'Ver súmula' : 'Controlar partida') + '">' +
+  var acoes = '<button type="button" class="btn btn--sm ' + (encerrado ? 'btn--ghost' : 'btn--primario-suave') + '" data-acao-jogo="controlar" data-id="' + escapeHtml(jogo.id) + '" title="' + (encerrado ? 'Ver súmula' : 'Controlar partida') + '">' +
     icone(encerrado ? 'lista' : 'play') + '<span>' + (encerrado ? 'Súmula' : 'Controlar') + '</span></button>';
   if (isMaster()) {
-    acoes += '<button type="button" class="icon-btn icon-btn--sm" data-acao-jogo="editar" data-id="' + jogo.id + '" title="Editar jogo" aria-label="Editar jogo">' + icone('editar') + '</button>' +
-      '<button type="button" class="icon-btn icon-btn--sm icon-btn--perigo" data-acao-jogo="apagar" data-id="' + jogo.id + '" title="Apagar jogo" aria-label="Apagar jogo">' + icone('lixeira') + '</button>';
+    acoes += '<button type="button" class="icon-btn icon-btn--sm" data-acao-jogo="editar" data-id="' + escapeHtml(jogo.id) + '" title="Editar jogo" aria-label="Editar jogo">' + icone('editar') + '</button>' +
+      '<button type="button" class="icon-btn icon-btn--sm icon-btn--perigo" data-acao-jogo="apagar" data-id="' + escapeHtml(jogo.id) + '" title="Apagar jogo" aria-label="Apagar jogo">' + icone('lixeira') + '</button>';
   }
   return '<div class="agenda-linha is-' + statusClasse(jogo) + '">' +
     '<span class="agenda-linha__hora">' + escapeHtml(jogo.horario) + '</span>' +
@@ -959,7 +987,7 @@ function atualizarJogosPorEquipe() {
     opcoes += getJogos().filter(function (j) { return j.status === 'FINALIZADO' && (j.timeA === equipe || j.timeB === equipe); })
       .sort(function (a, b) { return porDataHora(b, a); })
       .map(function (j) {
-        return '<option value="' + j.id + '">' + escapeHtml(j.modalidade + ' ' + generoCurto(j.genero) + ' — ' + j.timeA + ' ' + j.placarA + '×' + j.placarB + ' ' + j.timeB + ' (' + formatDateShort(j.data) + ')') + '</option>';
+        return '<option value="' + escapeHtml(j.id) + '">' + escapeHtml(j.modalidade + ' ' + generoCurto(j.genero) + ' — ' + j.timeA + ' ' + j.placarA + '×' + j.placarB + ' ' + j.timeB + ' (' + formatDateShort(j.data) + ')') + '</option>';
       }).join('');
   }
   document.getElementById('ponto_jogo').innerHTML = opcoes;
@@ -1197,7 +1225,8 @@ function configurarCadastros() {
     'editar-regulamento': abrirModalRegulamento,
     'apagar-regulamento': confirmarApagarRegulamento,
     'editar-usuario': editarUsuario,
-    'apagar-usuario': confirmarApagarUsuario
+    'apagar-usuario': confirmarApagarUsuario,
+    'recarregar-usuarios': function () { carregarUsuarios().catch(function () { /* a lista mostra o erro */ }); renderCadastros(); }
   };
   document.getElementById('cadastro-conteudo').addEventListener('click', function (e) {
     var btn = e.target.closest('[data-cad]');
@@ -1273,7 +1302,20 @@ function htmlListaRegulamentos() {
 }
 
 function htmlListaUsuarios() {
-  var usuarios = (_db.usuarios || []).slice().sort(function (a, b) {
+  /* A lista vem da API (GET /api/usuarios), não do Firestore */
+  var estado = getEstadoUsuarios();
+  if (estado === 'nao_carregado') {
+    carregarUsuarios().catch(function (err) { console.warn('Usuários não carregados:', err && err.codigo); });
+    estado = 'carregando';
+  }
+  if (estado === 'carregando' && !getUsuarios().length) return '<div class="skeleton sk-bloco"></div>';
+  if (estado === 'erro' && !getUsuarios().length) {
+    return htmlVazio('Não foi possível carregar os usuários', 'Verifique a conexão e tente de novo.', {
+      icone: 'wifi_off',
+      acaoHtml: '<button type="button" class="btn btn--secundario btn--sm" data-cad="recarregar-usuarios">Tentar de novo</button>'
+    });
+  }
+  var usuarios = getUsuarios().sort(function (a, b) {
     return (a.role === 'master' ? 0 : 1) - (b.role === 'master' ? 0 : 1) || String(a.nome || a.email).localeCompare(String(b.nome || b.email), 'pt-BR');
   });
   if (!usuarios.length) return htmlVazio('Nenhum usuário', '', { icone: 'usuarios' });
@@ -1552,7 +1594,11 @@ function configurarUploadBrasao() {
         canvas.width = Math.round(img.width * scale);
         canvas.height = Math.round(img.height * scale);
         canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-        brasaoAtual = canvas.toDataURL(formato, 0.85);
+        var dados = canvas.toDataURL(formato, 0.85);
+        /* PNG grande demais: tenta JPEG antes de recusar */
+        if (dados.length > 300000) dados = canvas.toDataURL('image/jpeg', 0.8);
+        if (!brasaoValido(dados)) { mostrarToast('Não foi possível usar essa imagem. Tente outra, menor.', 'erro'); return; }
+        brasaoAtual = dados;
         atualizarBrasaoPreview();
       };
       img.src = ev.target.result;
@@ -1563,7 +1609,16 @@ function configurarUploadBrasao() {
 
 function atualizarBrasaoPreview() {
   var preview = document.getElementById('brasao-preview');
-  preview.innerHTML = brasaoAtual ? '<img src="' + brasaoAtual + '" alt="Prévia do brasão">' : icone('escudo');
+  /* Imagem montada pelo DOM (nunca concatenada em HTML) e só se for um brasão válido */
+  if (brasaoAtual && !brasaoValido(brasaoAtual)) brasaoAtual = '';
+  if (brasaoAtual) {
+    var img = document.createElement('img');
+    img.alt = 'Prévia do brasão';
+    img.src = brasaoAtual;
+    preview.replaceChildren(img);
+  } else {
+    preview.innerHTML = icone('escudo');
+  }
   document.getElementById('btn-remover-brasao').hidden = !brasaoAtual;
 }
 
@@ -1619,6 +1674,7 @@ function salvarEquipe(e) {
   if (!nome || !turma) { mostrarToast('Informe o nome e a série da equipe.', 'erro'); return; }
   var repetida = getEquipes().some(function (eq) { return eq.nome.toLowerCase() === nome.toLowerCase() && String(eq.id) !== String(id); });
   if (repetida) { mostrarToast('Já existe uma equipe com esse nome neste turno.', 'erro'); return; }
+  if (brasaoAtual && !brasaoValido(brasaoAtual)) { mostrarToast('Brasão inválido. Escolha outra imagem.', 'erro'); return; }
   executar(id ? atualizarEquipe(String(id), { nome: nome, turma: turma, brasao: brasaoAtual }) : criarEquipe(nome, turma, brasaoAtual));
   fecharTodosModais();
   mostrarToast(id ? 'Equipe atualizada.' : 'Equipe cadastrada.', 'sucesso');
@@ -1628,11 +1684,16 @@ async function confirmarApagarEquipe(id) {
   var equipe = getEquipes().find(function (e) { return String(e.id) === String(id); });
   if (!equipe) return;
   var jogos = getJogos().filter(function (j) { return j.timeA === equipe.nome || j.timeB === equipe.nome; }).length;
+  var vinculos = getVinculosEquipe(String(id));
+  var extras = [];
+  if (vinculos.pontos) extras.push(vinculos.pontos + (vinculos.pontos === 1 ? ' registro de pontos' : ' registros de pontos'));
+  if (vinculos.valores) extras.push(vinculos.valores + (vinculos.valores === 1 ? ' lançamento' : ' lançamentos') + ' de Valores Olímpicos');
   var ok = await confirmarAcao({
     titulo: 'Apagar equipe?',
     texto: equipe.nome + (jogos
       ? ' aparece em ' + jogos + (jogos === 1 ? ' jogo, que continua' : ' jogos, que continuam') + ' na agenda com esse nome.'
-      : ' sai do turno.'),
+      : ' sai do turno.') +
+      (extras.length ? ' Também serão apagados ' + extras.join(' e ') + ' da equipe.' : ''),
     confirmar: 'Apagar',
     perigo: true
   });
@@ -1759,17 +1820,51 @@ function abrirModalUsuario() {
   document.getElementById('titulo-modal-usuario').textContent = 'Novo usuário';
   document.getElementById('role_usuario').value = 'mesario';
   document.getElementById('categoria_usuario').value = 'ambas';
+  modoSenhaUsuario(false);
   abrirModal('modal-usuario');
 }
 
+var SENHA_MINIMA = 10;
+
+/* Cadastro: senha obrigatória. Edição: opcional (em branco mantém a atual) */
+function modoSenhaUsuario(edicao) {
+  var campo = document.getElementById('senha_usuario');
+  campo.value = '';
+  campo.required = !edicao;
+  campo.placeholder = edicao ? 'Deixe em branco para manter' : 'Senha provisória (mín. ' + SENHA_MINIMA + ' caracteres)';
+  var dica = document.getElementById('dica-senha-usuario');
+  if (dica) {
+    dica.textContent = edicao
+      ? 'Deixe em branco para manter a senha atual. Uma senha nova é provisória: a pessoa troca no próximo acesso.'
+      : 'Senha provisória: a pessoa troca no primeiro acesso.';
+  }
+}
+
+/* Erros da API de usuários em mensagens claras */
+function erroUsuario(err) {
+  var codigo = err && err.codigo;
+  var textos = {
+    email_em_uso: 'Já existe um usuário com este e-mail.',
+    ultimo_master: 'Não é possível remover o último administrador.',
+    senha_fraca: 'Senha fraca. Use pelo menos ' + SENHA_MINIMA + ' caracteres.',
+    sem_sessao: 'Sua sessão terminou. Entre de novo para continuar.',
+    rede: 'Sem conexão com o servidor. Verifique a internet e tente de novo.'
+  };
+  if (textos[codigo]) { mostrarToast(textos[codigo], 'erro'); return; }
+  if (err && (err.status === 401 || err.status === 403)) { mostrarToast('Sem permissão para gerenciar usuários.', 'erro'); return; }
+  console.warn('Falha na API de usuários:', err && err.status, codigo);
+  mostrarToast('Não foi possível salvar o usuário. Tente de novo.', 'erro');
+}
+
 function editarUsuario(id) {
-  var user = (_db.usuarios || []).find(function (u) { return String(u.id) === String(id); });
+  var user = getUsuarios().find(function (u) { return String(u.id) === String(id); });
   if (!user) return;
   abrirModalUsuario();
   document.getElementById('usuario-edit-id').value = user.id;
   document.getElementById('nome_usuario').value = user.nome || '';
   document.getElementById('email_usuario').value = user.email;
-  document.getElementById('senha_usuario').value = user.senha || '';
+  /* A senha nunca volta do servidor: em branco mantém a atual */
+  modoSenhaUsuario(true);
   document.getElementById('role_usuario').value = user.role;
   document.getElementById('categoria_usuario').value = user.categoria || 'ambas';
   document.getElementById('titulo-modal-usuario').textContent = 'Editar usuário';
@@ -1780,31 +1875,40 @@ function salvarUsuarioForm(e) {
   var id = valor('usuario-edit-id');
   var dados = {
     nome: valor('nome_usuario').trim(),
-    email: valor('email_usuario').trim(),
+    email: valor('email_usuario').trim().toLowerCase(),
     senha: valor('senha_usuario'),
     role: valor('role_usuario'),
     categoria: valor('categoria_usuario')
   };
-  if (!dados.email || !dados.senha) { mostrarToast('E-mail e senha são obrigatórios.', 'erro'); return; }
+  if (!dados.email || (!id && !dados.senha)) { mostrarToast(id ? 'Informe o e-mail.' : 'E-mail e senha são obrigatórios.', 'erro'); return; }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(dados.email)) { mostrarToast('Informe um e-mail válido.', 'erro'); return; }
-  if (existeUsuarioComEmail(dados.email, id)) { mostrarToast('Já existe um usuário com este e-mail.', 'erro'); return; }
+  if (dados.senha && dados.senha.length < SENHA_MINIMA) { mostrarToast('A senha precisa ter pelo menos ' + SENHA_MINIMA + ' caracteres.', 'erro'); return; }
+  var repetido = getUsuarios().some(function (u) { return u.email === dados.email && String(u.id) !== String(id); });
+  if (repetido) { mostrarToast('Já existe um usuário com este e-mail.', 'erro'); return; }
   var atual = getUsuarioAtual();
   var euMesmo = id && atual && String(atual.id) === String(id);
   if (euMesmo && dados.role !== 'master') { mostrarToast('Você não pode tirar o seu próprio acesso de administrador.', 'erro'); return; }
-  executar(id ? atualizarUsuario(String(id), dados) : criarUsuario(dados));
-  /* Trocou o próprio e-mail: a sessão acompanha para não cair no login */
-  if (euMesmo) setSession(dados.email, dados.role, dados.categoria);
-  fecharTodosModais();
-  mostrarToast(id ? 'Usuário atualizado.' : 'Usuário criado.', 'sucesso');
+  if (!dados.senha) delete dados.senha;
+  var btn = document.getElementById('form-usuario').querySelector('[type="submit"]');
+  btn.disabled = true;
+  (id ? atualizarUsuario(String(id), dados) : criarUsuario(dados)).then(function () {
+    btn.disabled = false;
+    fecharTodosModais();
+    mostrarToast(id ? 'Usuário atualizado.' : 'Usuário criado.', 'sucesso');
+    /* Mudou o próprio cadastro: relê as claims do token */
+    if (euMesmo) atualizarSessao().catch(function () { /* segue com a sessão atual */ });
+  }, function (err) {
+    btn.disabled = false;
+    erroUsuario(err);
+  });
 }
 
 async function confirmarApagarUsuario(id) {
-  var user = (_db.usuarios || []).find(function (u) { return String(u.id) === String(id); });
+  var user = getUsuarios().find(function (u) { return String(u.id) === String(id); });
   if (!user) return;
   var ok = await confirmarAcao({ titulo: 'Apagar usuário?', texto: (user.nome || user.email) + ' perde o acesso ao painel.', confirmar: 'Apagar', perigo: true });
   if (!ok) return;
-  executar(apagarUsuario(String(id)));
-  mostrarToast('Usuário apagado.', 'info');
+  apagarUsuario(String(id)).then(function () { mostrarToast('Usuário apagado.', 'info'); }, erroUsuario);
 }
 
 /* O painel e o site público usam o horário oficial de Brasília (js/hora.js). Se o relógio do

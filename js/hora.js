@@ -7,13 +7,14 @@
    COMO FUNCIONA
    1. Consulta várias fontes ao mesmo tempo e mede, para cada uma, a diferença
       entre o relógio do aparelho e a hora dela (compensando a latência da rede):
-        • "site"  — cabeçalho HTTP Date do próprio servidor do site;
-        • "api"   — worldtimeapi.org, timeapi.io e cloudflare.com/cdn-cgi/trace.
+        • "site"  — cabeçalho HTTP Date do próprio servidor do site (fonte principal:
+                    duas leituras, sem cache, que precisam concordar);
+        • "api"   — timeapi.io e cloudflare.com/cdn-cgi/trace, só como RESERVA.
    2. As fontes são COMPARADAS entre si. Só vale um resultado confirmado por
-      2 fontes que concordam (até 3 s de diferença). Uma fonte isolada só é aceita
-      se for uma API de hora; o cabeçalho do site sozinho só vale para correções
-      pequenas (≤ 5 min), porque hospedagens com cache/CDN podem devolver Date
-      errado e isso já causou relógio adiantado.
+      2 amostras que concordam (até 3 s de diferença). O cabeçalho do site só vale
+      sozinho para correções pequenas (≤ 5 min), porque hospedagens com cache/CDN
+      podem devolver Date errado e isso já causou relógio adiantado; para correções
+      maiores (ou se o site falhar) as APIs de reserva precisam confirmar.
    3. Sem fontes confiáveis, usa o relógio do aparelho (nunca piora o que já havia).
    4. Para não "pular" o cronômetro, um novo valor só substitui o atual se
       diferir mais de 1,5 s.
@@ -138,18 +139,6 @@
     });
   }
 
-  function amostraWorldTime() {
-    var t0 = Date.now();
-    return comTempo('https://worldtimeapi.org/api/timezone/America/Sao_Paulo', null, 5000)
-      .then(function (r) { return r.json().then(function (j) { return [j, Date.now()]; }); })
-      .then(function (x) {
-        var j = x[0];
-        var ms = Date.parse(j.utc_datetime || '');
-        if (isNaN(ms) && typeof j.unixtime === 'number') ms = j.unixtime * 1000;
-        return amostra('worldtimeapi', 'api', ms, t0, x[1]);
-      });
-  }
-
   function amostraTimeApi() {
     var t0 = Date.now();
     return comTempo('https://timeapi.io/api/Time/current/zone?timeZone=America/Sao_Paulo', null, 5000)
@@ -185,21 +174,23 @@
     var ordenados = melhor.map(function (g) { return g.offset; }).sort(function (x, y) { return x - y; });
     var mediana = ordenados[Math.floor(ordenados.length / 2)];
     var confirmada = melhor.length >= 2;
+    var soSite = !melhor.some(function (x) { return x.tipo === 'api'; });
+    if (confirmada && soSite && Math.abs(mediana) > LIMITE_SITE_ISOLADO_MS) return { ok: false, motivo: 'Date do site distante do aparelho: precisa da confirmação de uma API' };
     if (!confirmada) {
       var unica = melhor[0];
       if (unica.tipo === 'site' && Math.abs(unica.offset) > LIMITE_SITE_ISOLADO_MS) return { ok: false, motivo: 'Date do site isolado e distante do aparelho: ignorado' };
     }
     return {
       ok: true, confirmada: confirmada, offset: mediana, n: melhor.length,
-      fonte: confirmada ? 'confirmada' : (melhor[0].tipo === 'api' ? 'api' : 'servidor')
+      fonte: confirmada ? (soSite ? 'servidor' : 'confirmada') : (melhor[0].tipo === 'api' ? 'api' : 'servidor')
     };
   }
 
-  /* Consulta tudo em paralelo; encerra assim que 2 fontes concordam (ou no limite de tempo) */
-  function coletar() {
+  /* Junta amostras em paralelo; encerra assim que 2 fontes concordam (ou no limite de tempo) */
+  function juntar(fontes) {
     return new Promise(function (resolve) {
       var amostras = [];
-      var pendentes = 4;
+      var pendentes = fontes.length;
       var fechado = false;
       var limite = setTimeout(fechar, TIMEOUT_COLETA_MS);
       function fechar() { if (fechado) return; fechado = true; clearTimeout(limite); resolve(amostras); }
@@ -207,10 +198,20 @@
         if (a) { amostras.push(a); var d = decidir(amostras); if (d.ok && d.confirmada) fechar(); }
         if (--pendentes === 0) fechar();
       }
-      [amostraSite, amostraWorldTime, amostraTimeApi, amostraCloudflare].forEach(function (f) {
+      fontes.forEach(function (f) {
         var p; try { p = f(); } catch (e) { chegou(null); return; }
         p.then(chegou, function () { chegou(null); });
       });
+    });
+  }
+
+  /* 1º o próprio site (duas leituras do cabeçalho Date, que precisam concordar). Só se elas
+     falharem, discordarem ou pedirem uma correção grande (> 5 min) entram as APIs de reserva. */
+  function coletar() {
+    return juntar([amostraSite, amostraSite]).then(function (doSite) {
+      var d = decidir(doSite);
+      if (d.ok && d.confirmada && Math.abs(d.offset) <= LIMITE_SITE_ISOLADO_MS) return doSite;
+      return juntar([amostraTimeApi, amostraCloudflare]).then(function (reserva) { return doSite.concat(reserva); });
     });
   }
 

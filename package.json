@@ -1,0 +1,17 @@
+{
+  "name": "jes2026",
+  "private": true,
+  "version": "1.0.0",
+  "description": "JES 2026: placar escolar (front estático) e backend de login em funções da Vercel",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@node-rs/argon2": "^2.0.2",
+    "firebase-admin": "^13.0.0"
+  }
+}

@@ -91,7 +91,7 @@ function renderLiveChips(palco) {
   if (el.hidden) { renderSeMudou(el, ''); return; }
   renderSeMudou(el, palco.map(function (j) {
     var selecionado = j.id === jogoAoVivoSelecionado;
-    return '<button type="button" role="tab" aria-selected="' + selecionado + '" class="live-chip' + (selecionado ? ' is-selecionado' : '') + '" data-jogo="' + j.id + '">' +
+    return '<button type="button" role="tab" aria-selected="' + selecionado + '" class="live-chip' + (selecionado ? ' is-selecionado' : '') + '" data-jogo="' + escapeHtml(j.id) + '">' +
       '<span class="live-chip__topo">' + htmlChipModalidade(j) + htmlStatus(j) + '</span>' +
       '<span class="live-chip__times">' +
         '<span>' + htmlBrasao(j.timeA, 'brasao--sm') + '<b>' + escapeHtml(j.timeA) + '</b></span>' +
@@ -147,7 +147,7 @@ function htmlPlacarPrincipal(jogo) {
         (periodo ? '<span class="placar__periodo">' + escapeHtml(periodo) + '</span>' : '') +
         '<div class="placar__numeros">' + htmlNumeroPlacar(chave + ':a', numA) + '<span class="placar__sep">:</span>' + htmlNumeroPlacar(chave + ':b', numB) + '</div>' +
         (regra.cronometro && !finalizado
-          ? '<span class="placar__relogio' + (jogo.status === 'AO VIVO' ? ' is-correndo' : '') + '">' + icone('relogio') + '<span data-relogio="' + jogo.id + '"></span></span>'
+          ? '<span class="placar__relogio' + (jogo.status === 'AO VIVO' ? ' is-correndo' : '') + '">' + icone('relogio') + '<span data-relogio="' + escapeHtml(jogo.id) + '"></span></span>'
           : '') +
         (emSet ? '<span class="placar__sets-resumo">Sets<b>' + jogo.placarA + ' × ' + jogo.placarB + '</b></span>' : '') +
       '</div>' +

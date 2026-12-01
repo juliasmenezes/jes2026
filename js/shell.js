@@ -37,10 +37,14 @@
   }
 
   var janelaAtual = null;
+  var documentoAtual = null;
 
   function aoCarregar() {
     var janela;
     try { janela = quadro.contentWindow; janela.location.href; } catch (e) { return; }
+    /* Mesmo documento já preparado (load e a checagem inicial podem coincidir) */
+    if (janela.document === documentoAtual) return;
+    documentoAtual = janela.document;
     janelaAtual = janela;
     var arquivo = (janela.location.pathname.split('/').pop() || 'home.html');
     if (PAGINAS.indexOf(arquivo) === -1) return;
@@ -65,5 +69,14 @@
   quadro.addEventListener('load', function () { try { quadro.contentWindow.focus(); } catch (e) { /* sem foco */ } });
 
   JESAudio.iniciar();
-  quadro.src = destinoInicial();
+  /* O js/quadro.js já abriu a página (sem esperar este script); só cobre o caso de ele faltar */
+  if (!quadro.getAttribute('src')) quadro.src = destinoInicial();
+  /* Com defer, a página do quadro pode ter terminado de carregar antes deste script */
+  try {
+    var docQuadro = quadro.contentDocument;
+    if (docQuadro && docQuadro.readyState === 'complete' && quadro.contentWindow.location.href !== 'about:blank') {
+      aoCarregar();
+      quadro.contentWindow.focus();
+    }
+  } catch (e) { /* ainda carregando */ }
 })();

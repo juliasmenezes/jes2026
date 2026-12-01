@@ -425,9 +425,14 @@ function renderSyncPill(estado) {
     ico = icone('wifi_off');
     texto = estado.pendentes ? 'Offline · ' + estado.pendentes + ' na fila' : 'Sem conexão';
   } else if (estado.erro && !estado.pendentes) {
+    /* Só falha de ESCRITA vira "Falha ao salvar"; erro de leitura de um listener tem texto próprio */
     classe = 'is-erro';
     ico = icone('info');
     texto = 'Falha ao salvar';
+  } else if (estado.erroLeitura && estado.erroLeitura.code === 'permission-denied') {
+    classe = 'is-erro';
+    ico = icone('info');
+    texto = 'Sem permissão';
   } else if (estado.pendentes) {
     classe = 'is-salvando';
     ico = '<span class="spinner"></span>';
@@ -496,6 +501,10 @@ function mostrarToast(mensagem, tipo, opcoes) {
 
 function erroAoSalvar(err) {
   console.error(err);
+  if (err && err.code === 'permission-denied') {
+    mostrarToast('Sem permissão para esta ação. Se o seu acesso mudou, saia e entre de novo.', 'erro');
+    return;
+  }
   mostrarToast('Não foi possível salvar. Verifique a conexão e tente de novo.', 'erro');
 }
 
@@ -972,8 +981,9 @@ function criarObservadorValores() {
 function renderAdminBar() {
   var el = document.getElementById('admin-bar');
   if (!el) return;
-  var sessao = typeof getSession === 'function' ? getSession() : null;
-  el.innerHTML = sessao
+  /* Só para quem o Firebase Auth confirma como administrador */
+  var master = typeof isMaster === 'function' && isMaster();
+  el.innerHTML = master
     ? '<div class="admin-edit-bar"><span>' + icone('escudo') + 'Você está conectado como organizador</span><a href="admin-master.html">Abrir painel ' + icone('seta') + '</a></div>'
     : '';
 }
@@ -990,6 +1000,8 @@ function initPaginaPublica(renderizar) {
     if (observarFora) observarFora();
     observarValores();
   };
+  if (window.authPronto) window.authPronto.then(renderAdminBar);
+  window.addEventListener('jes2026-sessao-mudou', renderAdminBar);
   onReady(function () {
     renderAdminBar();
     renderizarEObservar();
